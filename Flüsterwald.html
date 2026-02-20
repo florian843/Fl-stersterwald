@@ -1,0 +1,841 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Zauberwald Adventure</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;margin:0;background:#0e1413;color:#e8f1ef}
+    .app{display:grid;grid-template-columns: 1.6fr 1fr;gap:12px;padding:12px;max-width:1200px;margin:0 auto}
+    .card{background:#111b19;border:1px solid #223331;border-radius:12px;padding:12px}
+    h1{font-size:18px;margin:0 0 10px}
+    h2{font-size:14px;margin:0 0 8px;color:#bfe3db}
+    #log{height:420px;overflow:auto;white-space:pre-wrap;line-height:1.35}
+    .row{display:flex;gap:8px;flex-wrap:wrap}
+    button{background:#17302c;border:1px solid #2d4d46;color:#e8f1ef;border-radius:10px;padding:8px 10px;cursor:pointer}
+    button:disabled{opacity:.45;cursor:not-allowed}
+    input{flex:1;background:#0b1211;border:1px solid #2d4d46;color:#e8f1ef;border-radius:10px;padding:10px}
+    .pill{display:inline-block;padding:6px 10px;border-radius:999px;background:#0b1211;border:1px solid #2d4d46;margin:4px 6px 0 0;font-size:12px}
+    .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+    #map{width:100%;height:240px;background:#0b1211;border:1px solid #2d4d46;border-radius:12px}
+    ul{margin:6px 0 0 18px}
+    .tiny{font-size:12px;color:#b9d2cc}
+    .combat{background:#141f1d;border:1px solid #2d4d46;border-radius:12px;padding:10px;margin-top:8px}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="card">
+      <h1>🌲 Zauberwald Adventure</h1>
+      <div id="log"></div>
+
+      <div class="combat" id="combatBox" style="display:none">
+        <h2>⚔️ Kampf</h2>
+        <div class="row">
+          <button id="btnAttack">Angriff</button>
+          <button id="btnDefend">Verteidigen</button>
+          <button id="btnPotion">Trank (100%)</button>
+          <button id="btnFlee">Fliehen</button>
+        </div>
+        <div class="tiny" id="combatHint"></div>
+      </div>
+
+      <div style="height:10px"></div>
+      <h2>Ausgänge</h2>
+      <div class="row" id="exits"></div>
+
+      <div style="height:10px"></div>
+      <div class="row">
+        <input id="cmd" placeholder="Befehl: schau | inventar | gehe osten | hilfe" />
+        <button id="send">Senden</button>
+      </div>
+      <div class="tiny">Tipp: Du kannst auch einfach die Ausgangs-Buttons klicken.</div>
+    </div>
+
+    <div class="card">
+      <h2>🧭 Karte</h2>
+      <canvas id="map" width="560" height="240"></canvas>
+
+      <div style="height:10px"></div>
+      <h2>📊 Status</h2>
+      <div id="stats"></div>
+
+      <div style="height:10px"></div>
+      <h2>🎒 Inventar</h2>
+      <ul id="inv"></ul>
+
+      <div style="height:10px"></div>
+      <h2>⚙️ Aktionen</h2>
+      <div class="row">
+        <button id="btnLook">Schau</button>
+        <button id="btnHelp">Hilfe</button>
+        <button id="btnRestart">Neustart</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  // ---------------- STATE ----------------
+  const Mode = { EXPLORE:'EXPLORE', COMBAT:'COMBAT', ENDED:'ENDED' };
+
+  const state = {
+    mode: Mode.EXPLORE,
+    inInteraction: false, // ensures no random events during modal prompts
+
+    hpMax: 45,
+    hp: 45,
+    potions: 2,
+    gold: 0,
+    armor: 0,  // reduces incoming damage
+    weapon: 0, // bonus damage
+    blessing: false,
+
+    inventory: new Set(),
+    flags: new Set(),
+
+    room: null,
+    enemy: null,
+    rooms: {},
+    roomList: [],
+    merchantMet: false,
+    merchantChance: 0.14,
+  };
+
+  function rng(min, max){ return Math.floor(Math.random()*(max-min+1))+min; }
+  function chance(p){ return Math.random() < p; }
+
+  // ---------------- UI HELPERS ----------------
+  const $ = (id) => document.getElementById(id);
+  const logEl = $('log');
+  function log(msg){
+    logEl.textContent += msg + "\n";
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function syncUI(){
+    $('stats').innerHTML = `
+      <span class="pill">❤️ HP: ${state.hp}/${state.hpMax}</span>
+      <span class="pill">🧪 Tränke: ${state.potions}</span>
+      <span class="pill">🪙 Gold: ${state.gold}</span>
+      <span class="pill">🛡️ Rüstung: +${state.armor}</span>
+      <span class="pill">🗡️ Bonus: +${state.weapon}</span>
+      <span class="pill">📍 Ort: ${state.room?.name ?? '-'}</span>
+    `;
+
+    const inv = $('inv');
+    inv.innerHTML = '';
+    [...state.inventory].forEach(it => {
+      const li = document.createElement('li');
+      li.textContent = it;
+      inv.appendChild(li);
+    });
+    if(state.inventory.size === 0){
+      const li = document.createElement('li');
+      li.textContent = '(leer)';
+      inv.appendChild(li);
+    }
+
+    renderExits();
+    renderCombatBox();
+    drawMap();
+  }
+
+  function renderExits(){
+    const exits = $('exits');
+    exits.innerHTML = '';
+    const dirs = Object.keys(state.room.exits);
+    dirs.forEach(dir => {
+      const b = document.createElement('button');
+      b.textContent = dir;
+      b.disabled = state.mode !== Mode.EXPLORE;
+      b.onclick = () => move(dir);
+      exits.appendChild(b);
+    });
+    if(dirs.length === 0){
+      const span = document.createElement('span');
+      span.className = 'tiny';
+      span.textContent = 'Keine Ausgänge.';
+      exits.appendChild(span);
+    }
+  }
+
+  function renderCombatBox(){
+    const box = $('combatBox');
+    box.style.display = (state.mode === Mode.COMBAT) ? 'block' : 'none';
+    if(state.mode === Mode.COMBAT && state.enemy){
+      $('combatHint').textContent = `Gegner: ${state.enemy.name} (HP ${state.enemy.hp})`;
+    } else {
+      $('combatHint').textContent = '';
+    }
+    $('btnAttack').disabled = state.mode !== Mode.COMBAT;
+    $('btnDefend').disabled = state.mode !== Mode.COMBAT;
+    $('btnPotion').disabled = state.mode !== Mode.COMBAT;
+    $('btnFlee').disabled = state.mode !== Mode.COMBAT;
+  }
+
+  function withInteraction(fn){
+    state.inInteraction = true;
+    try { return fn(); }
+    finally { state.inInteraction = false; }
+  }
+
+  // ---------------- WORLD ----------------
+  function makeRoom(id,name,desc,x,y){
+    return { id,name,desc,x,y, exits:{}, events:[] };
+  }
+
+  function buildWorld(){
+    const r = {};
+    r.path = makeRoom('path','Der Flüsterpfad','Nebel hängt zwischen den Bäumen. Etwas beobachtet dich.',2,0);
+    r.mush = makeRoom('mush','Pilzlicht-Lichtung (Optional)','Glühende Pilze bilden Muster. Es riecht süßlich.',1,0);
+    r.stones = makeRoom('stones','Sprechende Steine','Vier Steine stehen im Kreis. „Zwei sind wahr, zwei sind falsch.“',3,0);
+    r.swamp = makeRoom('swamp','Der Nebelsumpf','Feuchter Boden, bitterer Nebel. Schritte klingen dumpf.',4,0);
+    r.mirror = makeRoom('mirror','Spiegel des Nebels','Drei Tore. Nur eines führt weiter.',5,0);
+    r.ruins = makeRoom('ruins','Die alte Ruine','Runen glimmen an brüchigen Mauern.',5,1);
+    r.armor = makeRoom('armor','Elfenlicht-Grotte (Optional)','Eine Statue hält eine Rüstung – versiegelt.',6,1);
+    r.runegate = makeRoom('runegate','Das Runentor','Ein Tor mit klarer Anleitung.',5,2);
+    r.shadow = makeRoom('shadow','Der Schattenwald','Schatten wirken lebendig, als hätten sie Hunger.',4,2);
+    r.shrine = makeRoom('shrine','Der verborgene Hain','Ein Altar mit Elementschalen.',3,2);
+    r.forge = makeRoom('forge','Schmiedekreis (Optional)','Eine Klinge schwebt – gebunden an Logik.',2,2);
+    r.sword = makeRoom('sword','Schwert-Höhle','Kalte Luft. Tief drin leuchtet etwas.',3,3);
+    r.ante = makeRoom('ante','Vorhalle der Finsternis','Schwarzer Stein. Hier ist es endgültig.',2,4);
+    r.heart = makeRoom('heart','Herz der Finsternis','Morvaths Kreis pulsiert aus schwarzem Glas.',1,4);
+
+    // exits
+    r.path.exits.westen = 'mush';
+    r.mush.exits.osten = 'path';
+
+    r.path.exits.osten = 'stones';
+    r.stones.exits.westen = 'path';
+
+    r.stones.exits.osten = 'swamp';
+    r.swamp.exits.westen = 'stones';
+
+    r.swamp.exits.osten = 'mirror';
+    r.mirror.exits.westen = 'swamp';
+
+    r.mirror.exits.süden = 'ruins';
+    r.ruins.exits.norden = 'mirror';
+
+    r.ruins.exits.osten = 'armor';
+    r.armor.exits.westen = 'ruins';
+
+    r.ruins.exits.süden = 'runegate';
+    r.runegate.exits.norden = 'ruins';
+
+    r.runegate.exits.westen = 'shadow';
+    r.shadow.exits.osten = 'runegate';
+
+    r.shadow.exits.westen = 'shrine';
+    r.shrine.exits.osten = 'shadow';
+
+    r.shrine.exits.westen = 'forge';
+    r.forge.exits.osten = 'shrine';
+
+    r.shrine.exits.süden = 'sword';
+    r.sword.exits.norden = 'shrine';
+
+    r.sword.exits.süden = 'ante';
+    r.ante.exits.norden = 'sword';
+
+    r.ante.exits.westen = 'heart';
+    r.heart.exits.osten = 'ante';
+
+    // enemies: only 2 fights + boss
+    const E1 = { name:'Wilder Oger', hp:20, aMin:3, aMax:7, heal:0, agile:false, boss:false };
+    const E2 = { name:'Wächter des Schwerts', hp:30, aMin:5, aMax:10, heal:0, agile:false, boss:false };
+    const B  = { name:'Hexenmeister Morvath', hp:42, aMin:6, aMax:12, heal:1, agile:true, boss:true };
+
+    // puzzles (4 main)
+    const p1 = () => withInteraction(() => {
+      const msg =
+`Regel: GENAU ZWEI Aussagen sind wahr, GENAU ZWEI sind falsch.
+Wähle die ZWEI wahren Steine.
+
+A: „Der nächste Kampf wartet tief in der Schwert-Höhle.“
+B: „Stein C sagt die Wahrheit.“
+C: „Der nächste Kampf wartet NICHT in der Schwert-Höhle.“
+D: „Stein A sagt die Wahrheit.“`;
+      const opts = ["A + B","A + C","A + D","B + D","C + D"];
+      const pick = prompt(msg + "\n\nOptionen:\n1) A+B\n2) A+C\n3) A+D\n4) B+D\n5) C+D\n\nGib 1-5 ein:");
+      return pick && pick.trim() === "3";
+    });
+
+    const p2 = () => withInteraction(() => {
+      const msg =
+`Drei Tore. Nur EINES führt weiter. Regel: GENAU EIN Satz ist wahr.
+
+Tor 1: „Tor 2 ist echt.“
+Tor 2: „Tor 3 ist echt.“
+Tor 3: „Tor 2 ist nicht echt.“
+
+Welches Tor wählst du? (1/2/3)`;
+      const a = prompt(msg);
+      return a && a.trim() === "2";
+    });
+
+    const p3 = () => withInteraction(() => {
+      const msg =
+`Anleitung:
+1) ERDE
+2) LUFT
+3) FEUER
+4) WASSER
+
+Gib die Anfangsbuchstaben ein (ELFW):`;
+      const a = prompt(msg);
+      return a && a.trim().toUpperCase() === "ELFW";
+    });
+
+    const p4 = () => withInteraction(() => {
+      const msg =
+`„Feuer wird durch Wasser beruhigt.
+Wasser findet Ruhe in Erde.
+Erde atmet durch Luft.“
+
+Wähle:
+1) Feuer → Wasser → Erde → Luft
+2) Feuer → Erde → Wasser → Luft
+3) Feuer → Luft → Erde → Wasser`;
+      const a = prompt(msg);
+      return a && a.trim() === "1";
+    });
+
+    // chest puzzles
+    const chestA = () => withInteraction(() => {
+      const a = prompt("Kistenschloss: 3, 6, 12, 24, ? (immer *2)\nGib die nächste Zahl ein:");
+      return a && a.trim() === "48";
+    });
+
+    // NEW chestB (Echo) - clean German
+    const chestB = () => withInteraction(() => {
+      const msg =
+`Rätsel:
+„Ich antworte dir, aber ich spreche nicht.
+Ich wiederhole nur, was du sagst.
+Je lauter du bist, desto lauter bin ich.“
+
+Was bin ich? (ein Wort)`;
+      const a = prompt(msg);
+      return a && a.trim().toLowerCase() === "echo";
+    });
+
+    // optional upgrades
+    const armorPuzzle = () => withInteraction(() => {
+      const a = prompt("Optionales Rätsel (Rüstung): 2, 4, 8, 16, ?\nGib die nächste Zahl ein:");
+      return a && a.trim() === "32";
+    });
+    const weaponPuzzle = () => withInteraction(() => {
+      const a = prompt(
+`Optionales Rätsel (Waffe): Nur eine Rune ist aktiv.
+
+- Wenn B aktiv ist, muss C aktiv sein.
+- C ist NICHT aktiv.
+
+Welche Rune ist aktiv? (A/B/C)`);
+      return a && a.trim().toUpperCase() === "A";
+    });
+
+    // event helpers
+    function fightEvent(key, template){
+      return () => {
+        if(state.flags.has(key)) return false;
+        state.flags.add(key);
+        startCombat({...template});
+        return true;
+      };
+    }
+    function puzzleEvent(key, fn, title){
+      return () => {
+        if(state.flags.has(key)) return false;
+        const ok = fn();
+        if(ok){ state.flags.add(key); log("✅ Rätsel gelöst: " + title); }
+        else { log("❌ Rätsel nicht gelöst. Du kannst später erneut versuchen."); }
+        return false;
+      };
+    }
+    function chestEvent(key, name, hint, puzzleFn){
+      return () => {
+        if(state.flags.has(key)) return false;
+        const open = withInteraction(() => confirm(`${name}\n\nHinweis:\n${hint}\n\nKiste versuchen?`));
+        if(!open){ log("📦 Du lässt die Kiste vorerst in Ruhe."); return false; }
+        const ok = puzzleFn();
+        if(!ok){ log("🔒 Kiste bleibt zu. (Du kannst später wiederkommen.)"); return false; }
+        state.flags.add(key);
+        grantChestLoot();
+        return false;
+      };
+    }
+
+    function grantChestLoot(){
+      // gold 45%, potion 35%, armor 20%
+      const x = Math.random();
+      if(x < 0.35){
+        state.potions++;
+        log("📦✨ Loot: Heiltrank (+1).");
+      } else if(x < 0.55){
+        if(state.armor < 4){
+          state.armor++;
+          state.inventory.add("Rüstungsteil (+1 Rüstung)");
+          log("📦🛡️ Loot: Rüstungsteil! (Rüstung +1)");
+        } else {
+          const gld = rng(15,30);
+          state.gold += gld;
+          log(`📦🪙 Loot: ${gld} Gold (Rüstung bereits sehr stark).`);
+        }
+      } else {
+        const gld = rng(10,35);
+        state.gold += gld;
+        log(`📦🪙 Loot: ${gld} Gold.`);
+      }
+      syncUI();
+    }
+
+    function giveItem(key, item, msg){
+      return () => {
+        if(state.flags.has(key)) return false;
+        state.flags.add(key);
+        state.inventory.add(item);
+        log("🎁 " + msg + " → Du erhältst: " + item);
+        syncUI();
+        return false;
+      };
+    }
+
+    function bossGate(){
+      return () => {
+        if(state.flags.has("bossGate")) return false;
+        if(!state.inventory.has("Luminara")){
+          log("🛑 Eine dunkle Barriere blockiert den Weg.");
+          log("Eine Stimme flüstert: „Nur Luminara kann Morvath verwunden…“");
+          return false;
+        }
+        state.flags.add("bossGate");
+        log("✨ Luminara leuchtet auf – die Barriere zerfällt.");
+        return false;
+      };
+    }
+
+    function forcedMerchant(){
+      return () => {
+        if(state.flags.has("merchant_forced")) return false;
+        state.flags.add("merchant_forced");
+        state.merchantMet = true;
+        openMerchant("🧳 Händler (fix vor dem Endboss)");
+        return false;
+      };
+    }
+
+    // place events
+    r.path.events.push(fightEvent("fight1", E1));
+    r.stones.events.push(puzzleEvent("puzzle1", p1, "Sprechende Steine"));
+    r.mirror.events.push(puzzleEvent("puzzle2", p2, "Spiegel des Nebels"));
+    r.runegate.events.push(puzzleEvent("puzzle3", p3, "Runentor"));
+    r.shrine.events.push(puzzleEvent("puzzle4", p4, "Gleichgewicht der Elemente"));
+
+    r.path.events.push(chestEvent("chest_path","Rätselkiste: Moosbänder","Die Schnüre wirken wie Zweierpaare – als würde alles verdoppelt.", chestA));
+    r.swamp.events.push(chestEvent("chest_swamp","Rätselkiste: Nebeltruhe","Ein Symbol sieht aus wie eine Schallwelle.", chestB));
+    r.shadow.events.push(chestEvent("chest_shadow","Rätselkiste: Schattenriegel","3–6–12–24 ist in den Deckel geritzt.", chestA));
+
+    r.armor.events.push(puzzleEvent("optArmor", armorPuzzle, "Elfenlicht-Siegel"));
+    r.armor.events.push(() => {
+      if(state.flags.has("optArmorReward")) return false;
+      if(!state.flags.has("optArmor")) return false;
+      state.flags.add("optArmorReward");
+      if(state.armor < 4){
+        state.armor++;
+        state.inventory.add(`Rüstung: Moosstahlpanzer (Rüstung +${state.armor})`);
+        log(`🛡️ Der Moosstahlpanzer legt sich um dich. (Rüstung +${state.armor})`);
+      } else log("🛡️ Deine Rüstung ist bereits maximal.");
+      syncUI(); return false;
+    });
+
+    r.forge.events.push(puzzleEvent("optWeapon", weaponPuzzle, "Runenschmied-Logik"));
+    r.forge.events.push(() => {
+      if(state.flags.has("optWeaponReward")) return false;
+      if(!state.flags.has("optWeapon")) return false;
+      state.flags.add("optWeaponReward");
+      if(state.weapon < 4){
+        state.weapon++;
+        state.inventory.add(`Waffe: Runenklinge (Bonus +${state.weapon})`);
+        log(`🗡️ Die Runenklinge brennt kurz auf. (Bonus-Schaden +${state.weapon})`);
+      } else log("🗡️ Dein Bonus-Schaden ist bereits maximal.");
+      syncUI(); return false;
+    });
+
+    r.sword.events.push(fightEvent("fight2", E2));
+    r.sword.events.push(giveItem("gainSword","Luminara","Du hebst Luminara auf – die Klinge leuchtet wie Morgensonne"));
+
+    r.ante.events.push(forcedMerchant());
+
+    r.heart.events.push(bossGate());
+    r.heart.events.push(fightEvent("bossFight", B));
+
+    state.rooms = r;
+    state.roomList = Object.values(r);
+    state.room = r.path;
+  }
+
+  // ---------------- MERCHANT ----------------
+  function maybeRandomMerchant(){
+    if(state.mode !== Mode.EXPLORE) return;
+    if(state.inInteraction) return;
+    if(state.merchantMet) return;
+    if(state.room.id === 'ante' || state.room.id === 'heart') return;
+    if(chance(state.merchantChance)){
+      state.merchantMet = true;
+      openMerchant("🧳 Wanderhändler (zufällig)");
+    }
+  }
+
+  function openMerchant(title){
+    withInteraction(() => {
+      log("\n" + title + " erscheint zwischen den Bäumen.");
+      log("„Gold gegen nützliche Dinge… du wirst es brauchen.“");
+      while(true){
+        syncUI();
+        const choice = prompt(
+`${title}
+1) Heiltrank (+1)         — 15 Gold
+2) Rüstung verstärken     — 30 Gold (Rüstung +1, max 4)
+3) Waffe schärfen         — 30 Gold (Bonus +1, max 4)
+4) Gehen
+
+Dein Gold: ${state.gold}
+Rüstung: +${state.armor} | Bonus: +${state.weapon} | Tränke: ${state.potions}
+`);
+        if(choice === null || choice.trim() === "4"){ log("Der Händler nickt und verschwindet."); break; }
+        const c = choice.trim();
+        if(c === "1"){
+          if(state.gold < 15){ log("🛑 Nicht genug Gold."); continue; }
+          state.gold -= 15; state.potions++; log("🧪 Gekauft: Heiltrank (+1).");
+        } else if(c === "2"){
+          if(state.gold < 30){ log("🛑 Nicht genug Gold."); continue; }
+          if(state.armor >= 4){ log("🛡️ Rüstung ist bereits am Maximum."); continue; }
+          state.gold -= 30; state.armor++; state.inventory.add(`Upgrade: Rüstung +${state.armor}`);
+          log(`🛡️ Gekauft: Rüstung verstärkt. (Rüstung +${state.armor})`);
+        } else if(c === "3"){
+          if(state.gold < 30){ log("🛑 Nicht genug Gold."); continue; }
+          if(state.weapon >= 4){ log("🗡️ Bonus ist bereits am Maximum."); continue; }
+          state.gold -= 30; state.weapon++; state.inventory.add(`Upgrade: Waffe +${state.weapon}`);
+          log(`🗡️ Gekauft: Waffe geschärft. (Bonus +${state.weapon})`);
+        } else {
+          log("Der Händler: „Sag 1, 2, 3 oder 4…“");
+        }
+      }
+      syncUI();
+    });
+  }
+
+  // ---------------- COMBAT ----------------
+  function startCombat(enemy){
+    state.mode = Mode.COMBAT;
+    state.enemy = enemy;
+
+    log("\n⚔️ Kampf startet!");
+    log(`🧟 Gegner: ${enemy.name} (HP ${enemy.hp})`);
+
+    // 20% elf help
+    if(chance(0.20)){
+      const dmg = rng(5,10);
+      enemy.hp = Math.max(0, enemy.hp - dmg);
+      state.blessing = true;
+      log("✨ Eine mysteriöse Elfe erscheint!");
+      log(`🏹 Pfeile aus dem Nichts! (-${dmg} Gegner-HP)`);
+      log("„Du bist nicht allein…“");
+    }
+
+    syncUI();
+  }
+
+  function endCombatWin(){
+    const boss = state.enemy?.boss;
+    log(`✅ ${state.enemy.name} besiegt!`);
+    state.enemy = null;
+    state.mode = Mode.EXPLORE;
+
+    if(boss){
+      log("\n🏁 SIEG! Morvath fällt – der Wald beginnt zu heilen. 🌿✨");
+      state.mode = Mode.ENDED;
+      syncUI();
+      return;
+    }
+
+    if(chance(0.25)){ state.potions++; log("🧪 Du findest einen Trank. (+1)"); }
+    if(chance(0.20)){ const g = rng(6,20); state.gold += g; log(`🪙 Du findest ${g} Gold.`); }
+
+    // continue room events
+    processRoomEvents();
+    syncUI();
+  }
+
+  function enemyTurn(defending){
+    const e = state.enemy;
+    if(!e) return;
+
+    if(e.heal && e.hp > 0){
+      e.hp += e.heal;
+      log(`🩹 ${e.name} regeneriert ${e.heal} HP. (Gegner-HP: ${e.hp})`);
+    }
+
+    let dmg = rng(e.aMin, e.aMax);
+    if(defending) dmg = Math.max(1, Math.floor(dmg/2));
+    dmg = Math.max(0, dmg - state.armor);
+
+    if(state.blessing && chance(0.10)){
+      dmg = Math.max(0, dmg - 2);
+      log("✨ Ein Wind lenkt den Schlag ab… (-2 Schaden)");
+    }
+
+    state.hp = Math.max(0, state.hp - dmg);
+    log(`👊 ${e.name} trifft dich für ${dmg}. (Dein HP: ${state.hp}/${state.hpMax})`);
+
+    if(state.hp <= 0){
+      log("\n💀 NIEDERLAGE! Du bist gefallen.");
+      state.mode = Mode.ENDED;
+    }
+    syncUI();
+  }
+
+  function playerAttack(){
+    const e = state.enemy;
+    if(!e) return;
+    const hasL = state.inventory.has("Luminara");
+
+    let dmg = hasL ? rng(7,11) : rng(4,8);
+    dmg += state.weapon;
+
+    if(e.boss && !hasL){
+      dmg = Math.max(1, dmg - 4);
+      log("🕯️ Ohne Luminara dämpft Morvaths Magie deinen Schlag!");
+    }
+
+    if(e.agile && chance(0.25)){
+      log(`💨 ${e.name} weicht aus!`);
+    } else {
+      e.hp = Math.max(0, e.hp - dmg);
+      log(`🗡️ Du triffst ${e.name} für ${dmg}. (Gegner-HP: ${e.hp})`);
+    }
+
+    if(e.hp <= 0){ endCombatWin(); return; }
+    enemyTurn(false);
+  }
+
+  function playerDefend(){
+    log("🛡️ Du verteidigst dich.");
+    enemyTurn(true);
+  }
+
+  function playerPotion(){
+    if(state.potions <= 0){ log("🧪 Keine Tränke mehr!"); return; }
+    state.potions--;
+    const before = state.hp;
+    state.hp = state.hpMax;
+    log(`🧪 Trank: ${before} → ${state.hp}/${state.hpMax}`);
+    enemyTurn(false);
+  }
+
+  function playerFlee(){
+    const e = state.enemy;
+    const p = e.boss ? 0.18 : 0.55;
+    if(chance(p)){
+      log("🏃 Du entkommst!");
+      state.enemy = null;
+      state.mode = Mode.EXPLORE;
+      processRoomEvents();
+      syncUI();
+    } else {
+      log("❌ Flucht misslingt!");
+      enemyTurn(false);
+    }
+  }
+
+  // ---------------- ROOM PROCESSING ----------------
+  function processRoomEvents(){
+    if(state.mode !== Mode.EXPLORE) return;
+
+    // random merchant on entry (not in menus)
+    maybeRandomMerchant();
+    if(state.mode !== Mode.EXPLORE) return;
+
+    for(const ev of state.room.events){
+      if(state.mode !== Mode.EXPLORE) break;
+      const stop = ev();
+      if(stop) break;
+    }
+  }
+
+  function enterRoom(id){
+    state.room = state.rooms[id];
+    log(`\n📍 ${state.room.name}`);
+    log(state.room.desc);
+    processRoomEvents();
+    syncUI();
+  }
+
+  function move(dir){
+    if(state.mode !== Mode.EXPLORE) return;
+    const next = state.room.exits[dir];
+    if(!next){ log("Dorthin kannst du nicht gehen."); return; }
+    enterRoom(next);
+  }
+
+  // ---------------- COMMANDS ----------------
+  function handleCmd(line){
+    const s = line.trim();
+    if(!s) return;
+    log("🧑 Du: " + s);
+
+    const parts = s.toLowerCase().split(/\s+/);
+    const cmd = parts[0];
+    const arg = parts.slice(1).join(' ');
+
+    if(cmd === "hilfe"){
+      log(`Befehle:
+- schau
+- inventar
+- gehe <richtung>
+- hilfe
+
+Hinweise:
+- Nur 2 Kämpfe + Endboss
+- Rätselkisten geben Loot (Tränke/Rüstung/Gold)
+- Händler zufällig, aber fix vor Endboss
+- Tränke heilen 100%`);
+    } else if(cmd === "schau"){
+      log(`\n📍 ${state.room.name}\n${state.room.desc}`);
+      log("Ausgänge: " + Object.keys(state.room.exits).join(", "));
+    } else if(cmd === "inventar"){
+      log("🎒 Inventar: " + ([...state.inventory].join(", ") || "(leer)"));
+    } else if(cmd === "gehe"){
+      if(!arg){ log("Wohin? Beispiel: gehe osten"); return; }
+      move(arg);
+    } else {
+      log("🤖 Unbekannter Befehl. Tipp: hilfe");
+    }
+  }
+
+  // ---------------- MAP ----------------
+  function drawMap(){
+    const c = $('map');
+    const ctx = c.getContext('2d');
+    ctx.clearRect(0,0,c.width,c.height);
+
+    // compute bounds
+    let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+    for(const rm of state.roomList){
+      minX = Math.min(minX, rm.x); minY = Math.min(minY, rm.y);
+      maxX = Math.max(maxX, rm.x); maxY = Math.max(maxY, rm.y);
+    }
+    const cols = maxX-minX+1, rows = maxY-minY+1;
+    const pad = 16;
+    const cell = Math.max(26, Math.min((c.width-2*pad)/cols, (c.height-2*pad)/rows));
+    const startX = (c.width - cell*cols)/2;
+    const startY = (c.height - cell*rows)/2;
+
+    function center(rm){
+      return {
+        x: startX + (rm.x-minX)*cell + cell/2,
+        y: startY + (rm.y-minY)*cell + cell/2
+      };
+    }
+
+    // connections
+    ctx.strokeStyle = "#2d4d46";
+    ctx.lineWidth = 2;
+    for(const rm of state.roomList){
+      const p1 = center(rm);
+      for(const k in rm.exits){
+        const to = state.rooms[rm.exits[k]];
+        const p2 = center(to);
+        ctx.beginPath(); ctx.moveTo(p1.x,p1.y); ctx.lineTo(p2.x,p2.y); ctx.stroke();
+      }
+    }
+
+    // nodes
+    for(const rm of state.roomList){
+      const x = startX + (rm.x-minX)*cell + 4;
+      const y = startY + (rm.y-minY)*cell + 4;
+      const w = cell-8, h=cell-8;
+      const isCur = rm.id === state.room.id;
+
+      ctx.fillStyle = isCur ? "#2a4a87" : "#111b19";
+      ctx.strokeStyle = isCur ? "#bfe3db" : "#2d4d46";
+      ctx.lineWidth = isCur ? 3 : 2;
+
+      roundRect(ctx, x,y,w,h,10);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#e8f1ef";
+      ctx.font = "bold 11px system-ui";
+      const label = shortLabel(rm.id);
+      const tw = ctx.measureText(label).width;
+      ctx.fillText(label, x + (w-tw)/2, y + h/2 + 4);
+    }
+
+    // player marker
+    const pc = center(state.room);
+    ctx.fillStyle = "#34d399";
+    ctx.beginPath(); ctx.arc(pc.x, pc.y, 6, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle="#00110d"; ctx.lineWidth=2; ctx.stroke();
+  }
+
+  function roundRect(ctx,x,y,w,h,r){
+    ctx.beginPath();
+    ctx.moveTo(x+r,y);
+    ctx.arcTo(x+w,y,x+w,y+h,r);
+    ctx.arcTo(x+w,y+h,x,y+h,r);
+    ctx.arcTo(x,y+h,x,y,r);
+    ctx.arcTo(x,y,x+w,y,r);
+    ctx.closePath();
+  }
+
+  function shortLabel(id){
+    const map = {
+      path:"FP", mush:"PL", stones:"ST", swamp:"NS", mirror:"SN",
+      ruins:"RU", armor:"EG", runegate:"RT", shadow:"SW", shrine:"VH",
+      forge:"SK", sword:"SH", ante:"VF", heart:"HF"
+    };
+    return map[id] || id.slice(0,2).toUpperCase();
+  }
+
+  // ---------------- INIT ----------------
+  function reset(){
+    state.mode = Mode.EXPLORE;
+    state.inInteraction = false;
+    state.hpMax = 45; state.hp = 45; state.potions = 2;
+    state.gold = 0; state.armor = 0; state.weapon = 0;
+    state.blessing = false;
+    state.inventory = new Set();
+    state.flags = new Set();
+    state.enemy = null;
+    state.merchantMet = false;
+
+    buildWorld();
+    logEl.textContent = "";
+    log("🌲 Der verzauberte Wald von Thar’Gor");
+    log("Du suchst Luminara, um Morvath zu besiegen.");
+    log("Rätselkisten geben Loot. Händler taucht zufällig auf – aber fix vor dem Endboss.");
+    log("Tränke heilen 100% HP.");
+    enterRoom('path');
+  }
+
+  // buttons
+  $('send').onclick = () => { handleCmd($('cmd').value); $('cmd').value=''; };
+  $('cmd').addEventListener('keydown', (e)=>{ if(e.key==='Enter'){ $('send').click(); }});
+  $('btnLook').onclick = () => handleCmd("schau");
+  $('btnHelp').onclick = () => handleCmd("hilfe");
+  $('btnRestart').onclick = () => reset();
+
+  $('btnAttack').onclick = () => playerAttack();
+  $('btnDefend').onclick = () => playerDefend();
+  $('btnPotion').onclick = () => playerPotion();
+  $('btnFlee').onclick = () => playerFlee();
+
+  reset();
+})();
+</script>
+</body>
+</html>
